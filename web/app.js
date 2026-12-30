@@ -1,4 +1,7 @@
+import { getIdToken, initializeOidc, signIn, signOut } from "./oidc.js";
+
 const API_BASE = "";
+const authButton = document.querySelector("#authButton");
 
 const appShell = document.querySelector("#appShell");
 const collapseButton = document.querySelector("#collapseButton");
@@ -133,9 +136,11 @@ function startTypeReadout() {
 }
 
 async function apiFetch(path, options = {}) {
+  const token = getIdToken();
   const response = await fetch(`${API_BASE}${path}`, {
     headers: {
       "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
@@ -164,6 +169,12 @@ async function loadOverview() {
   setConnectionStatus("Connecting", "");
   refreshButton.disabled = true;
   try {
+    if (window.KUBEPILOT_OIDC) {
+      const health = await apiFetch("/api/v1/cluster/health");
+      renderWorkloads(health);
+      setConnectionStatus("API connected", "ok");
+      return;
+    }
     const [status, capabilities, health, traces, audit] = await Promise.all([
       apiFetch("/api/v1/status"),
       apiFetch("/api/v1/capabilities"),
@@ -594,7 +605,7 @@ async function diagnoseDeployment(namespace, deployment) {
   try {
     const encodedNamespace = encodeURIComponent(namespace);
     const encodedDeployment = encodeURIComponent(deployment);
-    const [diagnosis, report, remediation, markdown] = await Promise.all([
+    const [diagnosis, report, remediation] = await Promise.all([
       apiFetch(
         `/api/v1/cluster/namespaces/${encodedNamespace}/deployments/${encodedDeployment}/diagnose`,
       ),
@@ -604,10 +615,15 @@ async function diagnoseDeployment(namespace, deployment) {
       apiFetch(
         `/api/v1/cluster/namespaces/${encodedNamespace}/deployments/${encodedDeployment}/remediation-plan`,
       ),
-      apiFetch(
-        `/api/v1/cluster/namespaces/${encodedNamespace}/deployments/${encodedDeployment}/incident-report.md`,
-      ),
     ]);
+    const markdown = await apiFetch(
+      `/api/v1/cluster/incident-reports/${encodeURIComponent(report.report_id)}.md`,
+    );
+    if (window.KUBEPILOT_OIDC) {
+      const url = new URL(location.href);
+      url.searchParams.set("report", report.report_id);
+      history.replaceState(null, "", url);
+    }
     renderDiagnosis(diagnosis, remediation);
     renderIncidentReport(report);
     incidentMarkdown.textContent = markdown;
@@ -630,7 +646,7 @@ function renderIncidentReport(report) {
     const generatedAt = report.generated_at
       ? new Date(report.generated_at).toLocaleString()
       : "unknown time";
-    incidentArtifact.textContent = `Artifact ${report.report_id || "untracked"} / generated ${generatedAt}`;
+    incidentArtifact.textContent = `Artifact ${report.report_id || "untracked"} / generated ${generatedAt} / evidence ${report.evidence_status || "unknown"}: ${report.evidence_note || "Status unavailable"}`;
   }
   incidentCause.textContent = report.probable_cause;
   incidentImpact.textContent = report.operator_impact;
@@ -641,8 +657,9 @@ function renderIncidentReport(report) {
         .map(
           (item) => `
             <div class="timeline-item">
-              <span>${escapeHtml(item.source)}</span>
+              <span>${escapeHtml(item.source)} · ${escapeHtml(item.reference || "legacy reference unavailable")}</span>
               <p>${escapeHtml(item.message)}</p>
+              <small>Source time: ${escapeHtml(item.source_timestamp || "unknown")} · Collected: ${escapeHtml(item.collected_at || "unknown")}</small>
             </div>
           `,
         )
@@ -694,7 +711,7 @@ function renderDiagnosis(diagnosis, remediation) {
     )
     .join("");
   const eventItems = diagnosis.events
-    .map((event) => `<li><strong>${escapeHtml(event.reason)}:</strong> ${escapeHtml(event.message)}</li>`)
+    .map((event) => `<li><strong>${escapeHtml(event.reason)}:</strong> ${escapeHtml(event.message)} <small>Source time: ${escapeHtml(event.source_timestamp || "unknown")}</small></li>`)
     .join("");
   const logItems = diagnosis.logs
     .map(
@@ -876,7 +893,20 @@ function escapeHtml(value) {
   });
 }
 
-function boot() {
+async function boot() {
+  if (window.KUBEPILOT_OIDC && authButton) {
+    authButton.hidden = false;
+    try {
+      await initializeOidc();
+    } catch (error) {
+      console.error(error.message);
+    }
+    authButton.textContent = getIdToken() ? "Sign out" : "Sign in";
+    authButton.addEventListener("click", () => {
+      if (getIdToken()) signOut();
+      else signIn().catch((error) => console.error(error.message));
+    });
+  }
   bootTheme();
   startTypeReadout();
   if (themeToggle) {
@@ -1048,7 +1078,20 @@ function boot() {
     }
     diagnoseDeployment(namespace, deployment);
   });
-  loadOverview();
+  await loadOverview();
+  const savedId = new URLSearchParams(location.search).get("report");
+  if (savedId && getIdToken()) {
+    try {
+      const report = await apiFetch(`/api/v1/cluster/incident-reports/${encodeURIComponent(savedId)}`);
+      const markdown = await apiFetch(`/api/v1/cluster/incident-reports/${encodeURIComponent(savedId)}.md`);
+      renderIncidentReport(report);
+      incidentMarkdown.textContent = markdown;
+      location.hash = "incident";
+    } catch (error) {
+      incidentArtifact.textContent = `Saved report access denied: ${error.message}`;
+      location.hash = "incident";
+    }
+  }
 }
 
 boot();

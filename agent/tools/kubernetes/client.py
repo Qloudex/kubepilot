@@ -116,6 +116,7 @@ class KubernetesPythonClient:
     def __init__(self, *, mode: str = "kubeconfig", kubeconfig_path: str | None = None) -> None:
         try:
             from kubernetes import client, config
+            from kubernetes.client.exceptions import ApiException
         except ImportError as exc:
             raise RuntimeError(
                 "KUBEPILOT_K8S_MODE requires the optional 'kubernetes' package."
@@ -128,6 +129,8 @@ class KubernetesPythonClient:
 
         self._apps = client.AppsV1Api()
         self._core = client.CoreV1Api()
+        self._api_exception = ApiException
+        self._mode = mode
 
     async def list_deployments(self, namespace: str | None = None) -> tuple[WorkloadHealth, ...]:
         """Return deployment health from the configured cluster."""
@@ -144,21 +147,17 @@ class KubernetesPythonClient:
 
         try:
             deployment = self._apps.read_namespaced_deployment(name=name, namespace=namespace)
-        except Exception:
-            return None
+        except self._api_exception as exc:
+            if exc.status == 404:
+                return None
+            raise
         return _deployment_to_health(deployment)
 
     async def list_pods_for_deployment(self, namespace: str, name: str) -> tuple[PodStatus, ...]:
         """Return pods matching the deployment selector."""
 
-        deployment = self._apps.read_namespaced_deployment(name=name, namespace=namespace)
-        selector = deployment.spec.selector.match_labels or {}
-        label_selector = ",".join(f"{key}={value}" for key, value in selector.items())
-        response = self._core.list_namespaced_pod(
-            namespace=namespace,
-            label_selector=label_selector,
-        )
-        return tuple(_pod_to_status(item) for item in response.items)
+        pods = self._owned_pods(namespace, name)
+        return tuple(_pod_to_status(item) for item in pods)
 
     async def list_events_for_deployment(
         self,
@@ -167,11 +166,13 @@ class KubernetesPythonClient:
     ) -> tuple[KubernetesEvent, ...]:
         """Return warning and normal events mentioning the deployment name."""
 
-        response = self._core.list_namespaced_event(namespace=namespace)
+        pods = self._owned_pods(namespace, name)
+        pod_uids = {item.metadata.uid for item in pods}
+        response = self._core.list_namespaced_event(namespace=namespace, limit=100)
         events: list[KubernetesEvent] = []
         for item in response.items:
             involved = getattr(item.involved_object, "name", "")
-            if name in involved:
+            if getattr(item.involved_object, "uid", None) in pod_uids:
                 events.append(
                     KubernetesEvent(
                         namespace=namespace,
@@ -179,6 +180,9 @@ class KubernetesPythonClient:
                         reason=item.reason or "Unknown",
                         message=item.message or "",
                         event_type=item.type or "Normal",
+                        source_timestamp=(
+                            item.last_timestamp or item.event_time or item.first_timestamp
+                        ),
                     )
                 )
         return tuple(events)
@@ -192,6 +196,8 @@ class KubernetesPythonClient:
     ) -> tuple[ContainerLog, ...]:
         """Return recent and previous logs for pods matching the deployment selector."""
 
+        if self._mode == "in_cluster":
+            return ()
         pods = await self.list_pods_for_deployment(namespace=namespace, name=name)
         logs: list[ContainerLog] = []
         for pod in pods:
@@ -233,6 +239,38 @@ class KubernetesPythonClient:
                         )
                     )
         return tuple(logs)
+
+    def _owned_pods(self, namespace: str, name: str) -> tuple[Any, ...]:
+        """Select pods through Deployment -> ReplicaSet -> Pod ownership."""
+
+        deployment = self._apps.read_namespaced_deployment(name=name, namespace=namespace)
+        selector = deployment.spec.selector.match_labels or {}
+        if not selector:
+            return ()
+        label_selector = ",".join(f"{key}={value}" for key, value in selector.items())
+        replica_sets = self._apps.list_namespaced_replica_set(
+            namespace=namespace, label_selector=label_selector, limit=100
+        )
+        owned_rs_uids = {
+            item.metadata.uid
+            for item in replica_sets.items
+            if any(
+                owner.kind == "Deployment" and owner.uid == deployment.metadata.uid
+                for owner in (item.metadata.owner_references or ())
+            )
+        }
+        if not owned_rs_uids:
+            return ()
+        pods = self._core.list_namespaced_pod(
+            namespace=namespace, label_selector=label_selector, limit=100
+        )
+        return tuple(
+            item for item in pods.items
+            if any(
+                owner.kind == "ReplicaSet" and owner.uid in owned_rs_uids
+                for owner in (item.metadata.owner_references or ())
+            )
+        )
 
 
 class KubernetesServiceClient:

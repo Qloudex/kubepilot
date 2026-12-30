@@ -157,6 +157,7 @@ class KubernetesEventResponse(BaseModel):
     reason: str
     message: str
     event_type: str
+    source_timestamp: datetime | None = None
 
 
 class ContainerLogResponse(BaseModel):
@@ -186,6 +187,9 @@ class EvidenceItemResponse(BaseModel):
 
     source: str
     message: str
+    reference: str | None = None
+    source_timestamp: datetime | None = None
+    collected_at: datetime | None = None
 
 
 class IncidentReportResponse(BaseModel):
@@ -199,6 +203,8 @@ class IncidentReportResponse(BaseModel):
     probable_cause: str
     operator_impact: str
     impacted_resource: str
+    evidence_status: Literal["complete", "partial", "stale", "unknown"] = "unknown"
+    evidence_note: str = "Evidence status was not recorded for this report."
     evidence: list[EvidenceItemResponse] = Field(default_factory=list)
     timeline: list[EvidenceItemResponse] = Field(default_factory=list)
     next_actions: list[str] = Field(default_factory=list)
@@ -252,6 +258,9 @@ class AuditEventResponse(BaseModel):
     method: str
     path: str
     status_code: int
+    principal: str = "anonymous"
+    scope: str = ""
+    decision: str = "allowed"
 
 
 class AuditEventsResponse(BaseModel):
