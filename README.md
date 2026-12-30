@@ -148,6 +148,8 @@ environment.
 See [real-cluster readiness](docs/real-cluster-readiness.md) for the current
 boundary and [local cluster validation](docs/local-cluster.md) for the working
 fixture-mode Helm smoke test.
+The scoped in-cluster triage profile and its outstanding local gates are in
+[local rollout triage](docs/local-triage.md).
 
 ## Local development
 
